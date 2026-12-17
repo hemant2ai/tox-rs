@@ -7,7 +7,7 @@ A zero-dependency, single-binary Rust replacement for the Python `tox` test matr
 ## Why `tox-rs`?
 - **Zero Python Bootstrap:** The runner itself is a native Rust binary—no `pip install tox` needed to orchestrate your Python matrix.
 - **Parallel by Default:** Runs `envlist` environments concurrently across OS threads (`-j <N>`), instead of sequentially.
-- **Drop-In Config Support:** Parses `tox.ini` (`[tox]`, `envlist`, generative factors like `py{311,312}-django{42,50}`, `[testenv*]`, `deps`, `commands`, `setenv`, `passenv`, `changedir`, `{toxinidir}`, `{envname}`, `{posargs}`) and `pyproject.toml` `[tool.tox]` `legacy_tox_ini`.
+- **Drop-In Config Support:** Parses `tox.ini` (`[tox]`, `envlist`, generative factors like `py{311,312}-django{42,50}`, factor-conditional `deps`/`commands` like `py311:` / `!py311:`, `[testenv*]`, `commands_pre`, `commands`, `commands_post`, `setenv`, `passenv`, `changedir`, `{toxinidir}`, `{envname}`, `{env:KEY:default}`, `{posargs}`), `pyproject.toml` `[tool.tox]` `legacy_tox_ini`, and native `[tool.tox]` (`env_list`, `env_run_base`, `env.<name>`).
 - **`uv`-Aware:** Automatically uses `uv venv` and `uv pip install` when `uv` is on `PATH`, falling back to `python -m venv` + `pip`.
 - **CI-Ready JSON:** `--json` outputs structured per-environment pass/fail, exit code, and wall-clock `duration_ms`.
 

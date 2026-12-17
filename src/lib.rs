@@ -14,7 +14,9 @@ pub struct TestEnvSpec {
     pub name: String,
     pub basepython: Option<String>,
     pub deps: Vec<String>,
+    pub commands_pre: Vec<String>,
     pub commands: Vec<String>,
+    pub commands_post: Vec<String>,
     pub setenv: HashMap<String, String>,
     pub passenv: Vec<String>,
     pub changedir: Option<String>,
@@ -175,20 +177,76 @@ fn parse_passenv(raw: &str) -> Vec<String> {
         .collect()
 }
 
+fn matches_factor_condition(cond: &str, env_factors: &[&str]) -> bool {
+    // Supports `py311`, `py311,py312` (OR across commas), `py311-django42` (AND across hyphens), and `!lint`.
+    for branch in cond.split(',') {
+        let b = branch.trim();
+        if b.is_empty() {
+            continue;
+        }
+        let all_parts_match = b.split('-').all(|part| {
+            let p = part.trim();
+            if let Some(neg) = p.strip_prefix('!') {
+                !env_factors.contains(&neg)
+            } else {
+                env_factors.contains(&p)
+            }
+        });
+        if all_parts_match {
+            return true;
+        }
+    }
+    false
+}
+
+fn filter_factor_lines(lines: Vec<String>, env_name: &str) -> Vec<String> {
+    let env_factors: Vec<&str> = env_name.split('-').collect();
+    let mut out = Vec::new();
+    for line in lines {
+        if let Some(colon_idx) = line.find(':') {
+            let prefix = line[..colon_idx].trim();
+            // Treat as factor condition only if prefix has no spaces and looks like factor tags (not URLs/Windows drives)
+            let looks_like_factor = !prefix.is_empty()
+                && !prefix.contains(' ')
+                && !prefix.contains('/')
+                && !prefix.contains('\\')
+                && prefix.len() <= 40
+                && !matches!(prefix, "http" | "https" | "C" | "D");
+            if looks_like_factor {
+                if matches_factor_condition(prefix, &env_factors) {
+                    let val = line[colon_idx + 1..].trim();
+                    if !val.is_empty() {
+                        out.push(val.to_string());
+                    }
+                }
+                continue;
+            }
+        }
+        out.push(line);
+    }
+    out
+}
+
 fn apply_env_section(spec: &mut TestEnvSpec, kv: &HashMap<String, String>) {
     if let Some(bp) = kv.get("basepython") {
         spec.basepython = Some(bp.clone());
     }
     if let Some(deps) = kv.get("deps") {
-        spec.deps = parse_lines_list(deps);
+        spec.deps = filter_factor_lines(parse_lines_list(deps), &spec.name);
+    }
+    if let Some(pre) = kv.get("commands_pre") {
+        spec.commands_pre = filter_factor_lines(parse_lines_list(pre), &spec.name);
     }
     if let Some(cmds) = kv.get("commands") {
-        spec.commands = parse_lines_list(cmds);
+        spec.commands = filter_factor_lines(parse_lines_list(cmds), &spec.name);
     }
-    if let Some(se) = kv.get("setenv") {
+    if let Some(post) = kv.get("commands_post") {
+        spec.commands_post = filter_factor_lines(parse_lines_list(post), &spec.name);
+    }
+    if let Some(se) = kv.get("setenv").or_else(|| kv.get("set_env")) {
         spec.setenv.extend(parse_setenv(se));
     }
-    if let Some(pe) = kv.get("passenv") {
+    if let Some(pe) = kv.get("passenv").or_else(|| kv.get("pass_env")) {
         spec.passenv.extend(parse_passenv(pe));
     }
     if let Some(cd) = kv.get("changedir") {
@@ -221,7 +279,9 @@ pub fn parse_tox_ini(raw: &str) -> Result<ToxConfig, String> {
             name: env_name.clone(),
             basepython: None,
             deps: Vec::new(),
+            commands_pre: Vec::new(),
             commands: Vec::new(),
+            commands_post: Vec::new(),
             setenv: HashMap::new(),
             passenv: Vec::new(),
             changedir: None,
@@ -252,8 +312,121 @@ pub fn load_config(root: &Path) -> Result<ToxConfig, String> {
         if let Some(extracted) = extract_legacy_tox_ini(&raw) {
             return parse_tox_ini(&extracted);
         }
+        if let Some(native_cfg) = parse_native_pyproject_tox(&raw)? {
+            return Ok(native_cfg);
+        }
     }
-    Err(format!("No tox.ini or [tool.tox] legacy_tox_ini found in {}", root.display()))
+    Err(format!("No tox.ini or [tool.tox] found in {}", root.display()))
+}
+
+fn parse_toml_string_array(raw: &str) -> Vec<String> {
+    let mut items = Vec::new();
+    let mut cur = String::new();
+    let mut in_str: Option<char> = None;
+    for ch in raw.chars() {
+        match (in_str, ch) {
+            (None, '"') | (None, '\'') => {
+                in_str = Some(ch);
+                cur.clear();
+            }
+            (Some(q), c) if c == q => {
+                in_str = None;
+                items.push(cur.clone());
+            }
+            (Some(_), c) => cur.push(c),
+            _ => {}
+        }
+    }
+    items
+}
+
+fn parse_native_pyproject_tox(toml_raw: &str) -> Result<Option<ToxConfig>, String> {
+    if !toml_raw.contains("[tool.tox]") {
+        return Ok(None);
+    }
+    let mut current_sec = String::new();
+    let mut envlist: Vec<String> = Vec::new();
+    let mut base_deps: Vec<String> = Vec::new();
+    let mut base_cmds: Vec<String> = Vec::new();
+    let mut env_overrides: HashMap<String, (Vec<String>, Vec<String>)> = HashMap::new();
+
+    let lines: Vec<&str> = toml_raw.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let t = lines[i].trim();
+        if t.is_empty() || t.starts_with('#') {
+            i += 1;
+            continue;
+        }
+        if t.starts_with('[') && t.ends_with(']') {
+            current_sec = t[1..t.len() - 1].trim().to_string();
+            i += 1;
+            continue;
+        }
+        if current_sec.starts_with("tool.tox") {
+            if let Some(eq) = t.find('=') {
+                let k = t[..eq].trim();
+                let mut val = t[eq + 1..].trim().to_string();
+                while val.starts_with('[') && !val.contains(']') && i + 1 < lines.len() {
+                    i += 1;
+                    val.push(' ');
+                    val.push_str(lines[i].trim());
+                }
+                if current_sec == "tool.tox" && k == "env_list" {
+                    for item in parse_toml_string_array(&val) {
+                        envlist.extend(expand_factors(&item));
+                    }
+                } else if current_sec == "tool.tox.env_run_base" {
+                    if k == "deps" {
+                        base_deps = parse_toml_string_array(&val);
+                    } else if k == "commands" {
+                        let parts = parse_toml_string_array(&val);
+                        if !parts.is_empty() {
+                            base_cmds.push(parts.join(" "));
+                        }
+                    }
+                } else if let Some(ename) = current_sec.strip_prefix("tool.tox.env.") {
+                    let entry = env_overrides.entry(ename.to_string()).or_default();
+                    if k == "deps" {
+                        entry.0 = parse_toml_string_array(&val);
+                    } else if k == "commands" {
+                        let parts = parse_toml_string_array(&val);
+                        if !parts.is_empty() {
+                            entry.1.push(parts.join(" "));
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+
+    if envlist.is_empty() {
+        return Ok(None);
+    }
+
+    let mut envs = HashMap::new();
+    for env_name in &envlist {
+        let ov = env_overrides.get(env_name);
+        let deps = ov.map(|o| if o.0.is_empty() { base_deps.clone() } else { o.0.clone() }).unwrap_or_else(|| base_deps.clone());
+        let cmds = ov.map(|o| if o.1.is_empty() { base_cmds.clone() } else { o.1.clone() }).unwrap_or_else(|| base_cmds.clone());
+        envs.insert(
+            env_name.clone(),
+            TestEnvSpec {
+                name: env_name.clone(),
+                basepython: None,
+                deps: filter_factor_lines(deps, env_name),
+                commands_pre: Vec::new(),
+                commands: filter_factor_lines(cmds, env_name),
+                commands_post: Vec::new(),
+                setenv: HashMap::new(),
+                passenv: Vec::new(),
+                changedir: None,
+                skip_install: false,
+            },
+        );
+    }
+    Ok(Some(ToxConfig { envlist, envs }))
 }
 
 fn extract_legacy_tox_ini(toml_raw: &str) -> Option<String> {
@@ -278,6 +451,7 @@ pub fn substitute_vars(
     envdir: &Path,
     envpython: &str,
     posargs: &[String],
+    setenv: &HashMap<String, String>,
 ) -> String {
     let pos_joined = posargs.join(" ");
     let mut out = cmd
@@ -292,6 +466,25 @@ pub fn substitute_vars(
         if let Some(end_rel) = out[start..].find('}') {
             let default_val = &out[start + "{posargs:".len()..start + end_rel];
             let repl = if posargs.is_empty() { default_val.to_string() } else { pos_joined.clone() };
+            out.replace_range(start..start + end_rel + 1, &repl);
+        } else {
+            break;
+        }
+    }
+
+    // Support `{env:KEY}` and `{env:KEY:default}`
+    while let Some(start) = out.find("{env:") {
+        if let Some(end_rel) = out[start..].find('}') {
+            let inner = &out[start + "{env:".len()..start + end_rel];
+            let (key, default_val) = match inner.find(':') {
+                Some(c) => (&inner[..c], &inner[c + 1..]),
+                None => (inner, ""),
+            };
+            let repl = setenv
+                .get(key)
+                .cloned()
+                .or_else(|| env::var(key).ok())
+                .unwrap_or_else(|| default_val.to_string());
             out.replace_range(start..start + end_rel + 1, &repl);
         } else {
             break;
@@ -363,10 +556,15 @@ fn run_single_env(spec: &TestEnvSpec, opts: &RunOptions, use_uv: bool) -> EnvRes
         venv_python_path(&envdir).to_string_lossy().to_string()
     };
 
-    let resolved_cmds: Vec<String> = spec
-        .commands
+    let all_raw_cmds: Vec<&String> = spec
+        .commands_pre
         .iter()
-        .map(|c| substitute_vars(c, &opts.root_dir, &spec.name, &envdir, &py_in_env, &opts.posargs))
+        .chain(spec.commands.iter())
+        .chain(spec.commands_post.iter())
+        .collect();
+    let resolved_cmds: Vec<String> = all_raw_cmds
+        .iter()
+        .map(|c| substitute_vars(c, &opts.root_dir, &spec.name, &envdir, &py_in_env, &opts.posargs, &spec.setenv))
         .collect();
 
     if opts.dry_run {
@@ -664,12 +862,70 @@ commands = ruff check .
     }
 
     #[test]
-    fn substitutes_posargs_and_paths() {
+    fn filters_factor_conditions_and_env_substitutions() {
+        let ini = r#"
+[tox]
+envlist = py311-django42, py312-django50
+
+[testenv]
+deps =
+    pytest
+    django42: Django>=4.2,<4.3
+    django50: Django>=5.0,<5.1
+commands_pre =
+    python -c "print('pre')"
+commands =
+    py311: pytest -m fast
+    !py311: pytest
+commands_post =
+    python -c "print('post')"
+"#;
+        let cfg = parse_tox_ini(ini).unwrap();
+        assert_eq!(cfg.envs["py311-django42"].deps, vec!["pytest", "Django>=4.2,<4.3"]);
+        assert_eq!(cfg.envs["py311-django42"].commands, vec!["pytest -m fast"]);
+        assert_eq!(cfg.envs["py312-django50"].deps, vec!["pytest", "Django>=5.0,<5.1"]);
+        assert_eq!(cfg.envs["py312-django50"].commands, vec!["pytest"]);
+        assert_eq!(cfg.envs["py311-django42"].commands_pre, vec!["python -c \"print('pre')\""]);
+        assert_eq!(cfg.envs["py311-django42"].commands_post, vec!["python -c \"print('post')\""]);
+    }
+
+    #[test]
+    fn substitutes_posargs_env_and_paths() {
         let root = PathBuf::from("/repo");
         let envdir = PathBuf::from("/repo/.tox-rs/py312");
-        let s = substitute_vars("pytest {posargs:tests} --root {toxinidir} --env {envname}", &root, "py312", &envdir, "python", &[]);
-        assert_eq!(s, "pytest tests --root /repo --env py312");
-        let s2 = substitute_vars("pytest {posargs:tests}", &root, "py312", &envdir, "python", &["tests/unit".into()]);
+        let mut se = HashMap::new();
+        se.insert("MY_VAR".to_string(), "val1".to_string());
+        let s = substitute_vars(
+            "pytest {posargs:tests} --root {toxinidir} --env {envname} {env:MY_VAR:def} {env:MISSING:fallback}",
+            &root,
+            "py312",
+            &envdir,
+            "python",
+            &[],
+            &se,
+        );
+        assert_eq!(s, "pytest tests --root /repo --env py312 val1 fallback");
+        let s2 = substitute_vars("pytest {posargs:tests}", &root, "py312", &envdir, "python", &["tests/unit".into()], &se);
         assert_eq!(s2, "pytest tests/unit");
+    }
+
+    #[test]
+    fn parses_native_pyproject_toml_tox() {
+        let toml = r#"
+[tool.tox]
+env_list = ["py{311,312}", "lint"]
+
+[tool.tox.env_run_base]
+deps = ["pytest"]
+commands = ["pytest", "-q"]
+
+[tool.tox.env.lint]
+deps = ["ruff"]
+commands = ["ruff", "check", "."]
+"#;
+        let cfg = parse_native_pyproject_tox(toml).unwrap().unwrap();
+        assert_eq!(cfg.envlist, vec!["py311", "py312", "lint"]);
+        assert_eq!(cfg.envs["py311"].commands, vec!["pytest -q"]);
+        assert_eq!(cfg.envs["lint"].commands, vec!["ruff check ."]);
     }
 }
