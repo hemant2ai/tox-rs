@@ -8,7 +8,7 @@ use tox_rs::{load_config, results_to_json, run_matrix, RunOptions};
 
 fn print_help() {
     println!(
-        "tox-rs 0.1.0 — Zero-Python-bootstrap, parallel Rust runner for tox.ini\n\n\
+        "tox-rs 0.3.0 — uv-first, zero-Python-bootstrap runner for tox.ini\n\n\
          USAGE:\n  tox-rs [OPTIONS] [-- POSARGS...]\n\n\
          OPTIONS:\n  \
          -e, --env <LIST>       Comma-separated environments to run (default: envlist)\n  \

@@ -1,6 +1,6 @@
 [package]
 name = "tox-rs"
-version = "0.1.0"
+version = "0.3.0"
 edition = "2021"
 description = "A zero-Python-bootstrap, parallel Rust replacement for the Python tox test matrix runner"
 license = "Apache-2.0"

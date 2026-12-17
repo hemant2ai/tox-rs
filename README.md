@@ -11,7 +11,8 @@ Note: Python's `tox 4` already supports parallel execution via `tox run-parallel
 - **Zero Python Bootstrap:** The runner itself is a single native binary—CI runners don't need `pip install tox` first.
 - **`uv`-First Delegation:** Automatically uses `uv venv` and `uv pip install` when `uv` is on `PATH`, falling back to `python -m venv` + `pip`.
 - **Parallel Matrix + JSON CI Output:** Runs `envlist` concurrently across OS threads (`-j <N>`) and emits structured `--json` results (`passed`, `exit_code`, `duration_ms`).
-- **Real `tox.ini` & `[tool.tox]` Coverage:** Parses `[tox]`, `envlist`, generative factors (`py{311,312}-django{42,50}`), factor-conditional `deps`/`commands` (`py311:` / `!py311:`), `commands_pre`, `commands`, `commands_post`, `setenv`, `passenv`, `changedir`, `skip_install`, `{toxinidir}`, `{envname}`, `{env:KEY:default}`, `{posargs}`, `legacy_tox_ini`, and native `[tool.tox]` (`env_list`, `env_run_base`, `env.<name>`).
+- **Real `tox.ini` & Native TOML Subset:** Parses `tox.ini` (`[tox]`, `envlist`, generative factors like `py{311,312}-django{42,50}`, factor-conditional `deps`/`commands` including `linux:`/`darwin:`/`win32:`, `[testenv*]`, `commands_pre`, `commands`, `commands_post`, `depends`, `setenv`, `passenv`, `changedir`, `skip_install`, `{toxinidir}`, `{envname}`, `{env:KEY:default}`, `{posargs}`) and `pyproject.toml` `[tool.tox]` (`legacy_tox_ini` or native `env_list` / `env_run_base` / `env.<name>` subset).
+- **Environment Isolation & `PATH`:** Clears host environment variables (`env_clear`), passing only baseline OS runtime vars + `passenv` (with `*` prefix globs) + `setenv`, and prepends the virtualenv `bin/`/`Scripts\` directory to `PATH`.
 
 ---
 
@@ -36,6 +37,7 @@ cargo build --release
 
 ---
 
-## Honest Scope & Semantic Differences (v0.2.0)
+## Honest Scope & Semantic Differences (v0.3.0)
 - **Packaging phase:** Unless `skip_install = true` or `--no-venv` is set, `tox-rs` installs the local project directly (`uv pip install .` / `pip install .`) when `pyproject.toml` or `setup.py` is present, rather than building an intermediate sdist tarball first. Projects relying on sdist-build validation should still run `tox` in CI.
+- **Native TOML subset:** Custom parser supports `env_list`, `[tool.tox.env_run_base]`, and `[tool.tox.env.<name>]` (`deps`, `commands`), not full `tox 4` TOML conditional replacements.
 - **Not yet implemented:** Python `tox` plugin hooks (`tox-gh-actions`, `tox-docker`).

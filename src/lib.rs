@@ -19,6 +19,7 @@ pub struct TestEnvSpec {
     pub commands_post: Vec<String>,
     pub setenv: HashMap<String, String>,
     pub passenv: Vec<String>,
+    pub depends: Vec<String>,
     pub changedir: Option<String>,
     pub skip_install: bool,
 }
@@ -199,8 +200,19 @@ fn matches_factor_condition(cond: &str, env_factors: &[&str]) -> bool {
     false
 }
 
+fn current_platform_factor() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "win32"
+    } else if cfg!(target_os = "macos") {
+        "darwin"
+    } else {
+        "linux"
+    }
+}
+
 fn filter_factor_lines(lines: Vec<String>, env_name: &str) -> Vec<String> {
-    let env_factors: Vec<&str> = env_name.split('-').collect();
+    let mut env_factors: Vec<&str> = env_name.split('-').collect();
+    env_factors.push(current_platform_factor());
     let mut out = Vec::new();
     for line in lines {
         if let Some(colon_idx) = line.find(':') {
@@ -249,6 +261,9 @@ fn apply_env_section(spec: &mut TestEnvSpec, kv: &HashMap<String, String>) {
     if let Some(pe) = kv.get("passenv").or_else(|| kv.get("pass_env")) {
         spec.passenv.extend(parse_passenv(pe));
     }
+    if let Some(deps_env) = kv.get("depends") {
+        spec.depends.extend(parse_passenv(deps_env));
+    }
     if let Some(cd) = kv.get("changedir") {
         spec.changedir = Some(cd.clone());
     }
@@ -284,6 +299,7 @@ pub fn parse_tox_ini(raw: &str) -> Result<ToxConfig, String> {
             commands_post: Vec::new(),
             setenv: HashMap::new(),
             passenv: Vec::new(),
+            depends: Vec::new(),
             changedir: None,
             skip_install: false,
         };
@@ -421,6 +437,7 @@ fn parse_native_pyproject_tox(toml_raw: &str) -> Result<Option<ToxConfig>, Strin
                 commands_post: Vec::new(),
                 setenv: HashMap::new(),
                 passenv: Vec::new(),
+                depends: Vec::new(),
                 changedir: None,
                 skip_install: false,
             },
@@ -497,10 +514,27 @@ fn split_shell_words(cmd: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut cur = String::new();
     let mut quote: Option<char> = None;
-    for ch in cmd.chars() {
+    let mut chars = cmd.chars().peekable();
+    while let Some(ch) = chars.next() {
         match (quote, ch) {
             (Some(q), c) if c == q => quote = None,
+            (Some('"'), '\\') => {
+                if let Some(&next) = chars.peek() {
+                    if matches!(next, '"' | '\\' | '$') {
+                        cur.push(chars.next().unwrap());
+                    } else {
+                        cur.push('\\');
+                    }
+                } else {
+                    cur.push('\\');
+                }
+            }
             (Some(_), c) => cur.push(c),
+            (None, '\\') => {
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            }
             (None, '"') | (None, '\'') => quote = Some(ch),
             (None, c) if c.is_whitespace() => {
                 if !cur.is_empty() {
@@ -589,11 +623,12 @@ fn run_single_env(spec: &TestEnvSpec, opts: &RunOptions, use_uv: bool) -> EnvRes
             fs::create_dir_all(opts.root_dir.join(".tox-rs")).ok();
             let venv_out = if use_uv {
                 used_uv_flag = true;
-                Command::new("uv")
-                    .arg("venv")
-                    .arg(&envdir)
-                    .current_dir(&opts.root_dir)
-                    .output()
+                let mut uv_cmd = Command::new("uv");
+                uv_cmd.arg("venv").arg(&envdir);
+                if let Some(bp) = &spec.basepython {
+                    uv_cmd.arg("--python").arg(bp);
+                }
+                uv_cmd.current_dir(&opts.root_dir).output()
             } else {
                 Command::new(&base_py)
                     .arg("-m")
@@ -651,8 +686,9 @@ fn run_single_env(spec: &TestEnvSpec, opts: &RunOptions, use_uv: bool) -> EnvRes
                     .current_dir(&opts.root_dir)
                     .output()
             };
-            if let Ok(o) = dep_out {
-                if !o.status.success() {
+            match dep_out {
+                Ok(o) if o.status.success() => {}
+                Ok(o) => {
                     return EnvResult {
                         env: spec.name.clone(),
                         passed: false,
@@ -662,6 +698,18 @@ fn run_single_env(spec: &TestEnvSpec, opts: &RunOptions, use_uv: bool) -> EnvRes
                         commands_run: resolved_cmds,
                         stdout: String::from_utf8_lossy(&o.stdout).to_string(),
                         stderr: String::from_utf8_lossy(&o.stderr).to_string(),
+                    };
+                }
+                Err(e) => {
+                    return EnvResult {
+                        env: spec.name.clone(),
+                        passed: false,
+                        exit_code: 1,
+                        duration_ms: t0.elapsed().as_millis(),
+                        used_uv: used_uv_flag,
+                        commands_run: resolved_cmds,
+                        stdout: String::new(),
+                        stderr: format!("Failed to install deps: {}", e),
                     };
                 }
             }
@@ -688,8 +736,9 @@ fn run_single_env(spec: &TestEnvSpec, opts: &RunOptions, use_uv: bool) -> EnvRes
                     .current_dir(&opts.root_dir)
                     .output()
             };
-            if let Ok(o) = pkg_out {
-                if !o.status.success() {
+            match pkg_out {
+                Ok(o) if o.status.success() => {}
+                Ok(o) => {
                     return EnvResult {
                         env: spec.name.clone(),
                         passed: false,
@@ -699,6 +748,18 @@ fn run_single_env(spec: &TestEnvSpec, opts: &RunOptions, use_uv: bool) -> EnvRes
                         commands_run: resolved_cmds,
                         stdout: String::from_utf8_lossy(&o.stdout).to_string(),
                         stderr: String::from_utf8_lossy(&o.stderr).to_string(),
+                    };
+                }
+                Err(e) => {
+                    return EnvResult {
+                        env: spec.name.clone(),
+                        passed: false,
+                        exit_code: 1,
+                        duration_ms: t0.elapsed().as_millis(),
+                        used_uv: used_uv_flag,
+                        commands_run: resolved_cmds,
+                        stdout: String::new(),
+                        stderr: format!("Failed to install local package: {}", e),
                     };
                 }
             }
@@ -730,17 +791,39 @@ fn run_single_env(spec: &TestEnvSpec, opts: &RunOptions, use_uv: bool) -> EnvRes
         }
 
         let mut command = Command::new(&prog);
-        command.args(&parts[1..]).current_dir(&workdir);
-        for (k, v) in &spec.setenv {
-            command.env(k, v);
+        command.args(&parts[1..]).current_dir(&workdir).env_clear();
+
+        // tox-compatible baseline OS runtime vars (never leaks arbitrary host secrets)
+        const DEFAULT_PASSENV: &[&str] = &[
+            "PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP",
+            "LOCALAPPDATA", "APPDATA",
+            "HOME", "USERPROFILE", "LANG", "LC_ALL", "SSL_CERT_FILE", "SSL_CERT_DIR",
+        ];
+        for k in DEFAULT_PASSENV {
+            if let Ok(val) = env::var(k) {
+                command.env(k, val);
+            }
+        }
+        for pat in &spec.passenv {
+            if let Some(prefix) = pat.strip_suffix('*') {
+                for (k, v) in env::vars() {
+                    if k.starts_with(prefix) {
+                        command.env(k, v);
+                    }
+                }
+            } else if let Ok(val) = env::var(pat) {
+                command.env(pat, val);
+            }
         }
         if !opts.no_venv {
+            let venv_bin = if cfg!(windows) { envdir.join("Scripts") } else { envdir.join("bin") };
+            let sep = if cfg!(windows) { ";" } else { ":" };
+            let existing_path = env::var("PATH").unwrap_or_default();
+            command.env("PATH", format!("{}{}{}", venv_bin.display(), sep, existing_path));
             command.env("VIRTUAL_ENV", &envdir);
         }
-        for pk in &spec.passenv {
-            if let Ok(val) = env::var(pk) {
-                command.env(pk, val);
-            }
+        for (k, v) in &spec.setenv {
+            command.env(k, v);
         }
 
         match command.output() {
@@ -788,7 +871,7 @@ fn run_single_env(spec: &TestEnvSpec, opts: &RunOptions, use_uv: bool) -> EnvRes
     }
 }
 
-/// Run all selected environments in parallel (bounded by `opts.parallel`).
+/// Run selected environments in dependency-aware waves (`depends`), parallelizing within each wave.
 pub fn run_matrix(cfg: &ToxConfig, opts: &RunOptions) -> Vec<EnvResult> {
     let target_names: Vec<String> = match &opts.selected_envs {
         Some(sel) => sel.clone(),
@@ -800,31 +883,79 @@ pub fn run_matrix(cfg: &ToxConfig, opts: &RunOptions) -> Vec<EnvResult> {
         .collect();
 
     let use_uv = !opts.dry_run && !opts.no_venv && has_command("uv");
-    let workers = opts.parallel.max(1).min(specs.len().max(1));
-    let next_idx = Mutex::new(0usize);
-    let results: Mutex<Vec<(usize, EnvResult)>> = Mutex::new(Vec::with_capacity(specs.len()));
+    let selected_set: std::collections::HashSet<String> = specs.iter().map(|s| s.name.clone()).collect();
+    let mut completed: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut remaining: Vec<(usize, TestEnvSpec)> = specs.into_iter().enumerate().collect();
+    let mut ordered_results: Vec<(usize, EnvResult)> = Vec::with_capacity(remaining.len());
 
-    thread::scope(|s| {
-        for _ in 0..workers {
-            s.spawn(|| loop {
-                let idx = {
-                    let mut guard = next_idx.lock().unwrap();
-                    let cur = *guard;
-                    if cur >= specs.len() {
-                        return;
-                    }
-                    *guard += 1;
-                    cur
-                };
-                let res = run_single_env(&specs[idx], opts, use_uv);
-                results.lock().unwrap().push((idx, res));
-            });
+    while !remaining.is_empty() {
+        let mut wave = Vec::new();
+        let mut next_remaining = Vec::new();
+        for item in remaining {
+            let deps_met = item
+                .1
+                .depends
+                .iter()
+                .filter(|d| selected_set.contains(*d))
+                .all(|d| completed.contains(d));
+            if deps_met {
+                wave.push(item);
+            } else {
+                next_remaining.push(item);
+            }
         }
-    });
+        if wave.is_empty() {
+            // Cyclic dependency detected; fail remaining environments explicitly
+            for (idx, sp) in next_remaining {
+                ordered_results.push((
+                    idx,
+                    EnvResult {
+                        env: sp.name,
+                        passed: false,
+                        exit_code: 1,
+                        duration_ms: 0,
+                        used_uv: false,
+                        commands_run: Vec::new(),
+                        stdout: String::new(),
+                        stderr: "Cyclic `depends` configuration detected".to_string(),
+                    },
+                ));
+            }
+            break;
+        }
 
-    let mut ordered = results.into_inner().unwrap();
-    ordered.sort_by_key(|(i, _)| *i);
-    ordered.into_iter().map(|(_, r)| r).collect()
+        let workers = opts.parallel.max(1).min(wave.len().max(1));
+        let next_idx = Mutex::new(0usize);
+        let wave_results: Mutex<Vec<(usize, EnvResult)>> = Mutex::new(Vec::with_capacity(wave.len()));
+
+        thread::scope(|s| {
+            for _ in 0..workers {
+                s.spawn(|| loop {
+                    let pos = {
+                        let mut guard = next_idx.lock().unwrap();
+                        let cur = *guard;
+                        if cur >= wave.len() {
+                            return;
+                        }
+                        *guard += 1;
+                        cur
+                    };
+                    let (orig_idx, ref sp) = wave[pos];
+                    let res = run_single_env(sp, opts, use_uv);
+                    wave_results.lock().unwrap().push((orig_idx, res));
+                });
+            }
+        });
+
+        for (idx, res) in wave_results.into_inner().unwrap() {
+            completed.insert(res.env.clone());
+            ordered_results.push((idx, res));
+        }
+        remaining = next_remaining;
+    }
+
+    ordered_results.sort_by_key(|(i, _)| *i);
+    ordered_results.into_iter().map(|(_, r)| r).collect()
 }
 
 fn json_escape(s: &str) -> String {

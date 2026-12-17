@@ -121,3 +121,44 @@ skip_install = true
     assert!(results[2].stdout.contains("lint-ok"));
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn isolates_host_secrets_unless_in_passenv_and_orders_depends() {
+    let root = temp_dir("isolation_depends");
+    env::set_var("TOX_RS_SECRET", "top_secret_value");
+    env::set_var("TOX_RS_ALLOWED", "allowed_value");
+
+    let ini = r#"
+[tox]
+envlist = report, step1
+
+[testenv:step1]
+passenv = TOX_RS_ALLOWED
+commands =
+    python -c "import os; print(os.environ.get('TOX_RS_SECRET', 'BLOCKED'), os.environ.get('TOX_RS_ALLOWED', ''))"
+
+[testenv:report]
+depends = step1
+commands =
+    python -c "print('report-after-step1')"
+"#;
+    fs::write(root.join("tox.ini"), ini).unwrap();
+    let cfg = load_config(&root).unwrap();
+    let results = run_matrix(
+        &cfg,
+        &RunOptions {
+            root_dir: root.clone(),
+            selected_envs: None,
+            parallel: 2,
+            dry_run: false,
+            no_venv: true,
+            posargs: vec![],
+        },
+    );
+    assert_eq!(results.len(), 2);
+    assert!(results.iter().all(|r| r.passed));
+    // results[0] is report, results[1] is step1 (order preserved)
+    assert_eq!(results[1].stdout.trim(), "BLOCKED allowed_value");
+    assert_eq!(results[0].stdout.trim(), "report-after-step1");
+    let _ = fs::remove_dir_all(&root);
+}
