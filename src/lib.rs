@@ -666,6 +666,43 @@ fn run_single_env(spec: &TestEnvSpec, opts: &RunOptions, use_uv: bool) -> EnvRes
                 }
             }
         }
+
+        let has_pkg = opts.root_dir.join("pyproject.toml").exists() || opts.root_dir.join("setup.py").exists();
+        if !spec.skip_install && has_pkg {
+            let pkg_out = if use_uv {
+                used_uv_flag = true;
+                Command::new("uv")
+                    .arg("pip")
+                    .arg("install")
+                    .arg("--python")
+                    .arg(&py_in_env)
+                    .arg(".")
+                    .current_dir(&opts.root_dir)
+                    .output()
+            } else {
+                Command::new(&py_in_env)
+                    .arg("-m")
+                    .arg("pip")
+                    .arg("install")
+                    .arg(".")
+                    .current_dir(&opts.root_dir)
+                    .output()
+            };
+            if let Ok(o) = pkg_out {
+                if !o.status.success() {
+                    return EnvResult {
+                        env: spec.name.clone(),
+                        passed: false,
+                        exit_code: o.status.code().unwrap_or(1),
+                        duration_ms: t0.elapsed().as_millis(),
+                        used_uv: used_uv_flag,
+                        commands_run: resolved_cmds,
+                        stdout: String::from_utf8_lossy(&o.stdout).to_string(),
+                        stderr: String::from_utf8_lossy(&o.stderr).to_string(),
+                    };
+                }
+            }
+        }
     }
 
     let workdir = match &spec.changedir {

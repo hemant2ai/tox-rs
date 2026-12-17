@@ -74,3 +74,50 @@ commands = python --version
     assert_eq!(cfg.envlist, vec!["py311", "py312"]);
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn executes_real_world_factor_conditional_and_pre_post_matrix() {
+    let root = temp_dir("real_matrix");
+    let ini = r#"
+[tox]
+envlist = py{311,312}-core, lint
+
+[testenv]
+setenv =
+    MODE = test
+commands_pre =
+    python -c "print('pre:{envname}')"
+commands =
+    py311: python -c "print('311:{env:MODE}')"
+    py312: python -c "print('312:{env:MODE}')"
+    lint: python -c "print('lint-ok')"
+commands_post =
+    python -c "print('post:{envname}')"
+
+[testenv:lint]
+skip_install = true
+"#;
+    fs::write(root.join("tox.ini"), ini).unwrap();
+    let cfg = load_config(&root).unwrap();
+    assert_eq!(cfg.envlist, vec!["py311-core", "py312-core", "lint"]);
+    assert!(cfg.envs["lint"].skip_install);
+
+    let results = run_matrix(
+        &cfg,
+        &RunOptions {
+            root_dir: root.clone(),
+            selected_envs: None,
+            parallel: 3,
+            dry_run: false,
+            no_venv: true,
+            posargs: vec![],
+        },
+    );
+    assert_eq!(results.len(), 3);
+    assert!(results.iter().all(|r| r.passed));
+    assert!(results[0].stdout.contains("pre:py311-core"));
+    assert!(results[0].stdout.contains("311:test"));
+    assert!(results[0].stdout.contains("post:py311-core"));
+    assert!(results[2].stdout.contains("lint-ok"));
+    let _ = fs::remove_dir_all(&root);
+}
