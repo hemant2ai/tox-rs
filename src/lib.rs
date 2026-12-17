@@ -1,0 +1,675 @@
+//! tox-rs: Zero-Python-bootstrap, parallel Rust replacement for the Python `tox` matrix runner.
+
+use std::collections::HashMap;
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Mutex;
+use std::thread;
+use std::time::Instant;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TestEnvSpec {
+    pub name: String,
+    pub basepython: Option<String>,
+    pub deps: Vec<String>,
+    pub commands: Vec<String>,
+    pub setenv: HashMap<String, String>,
+    pub passenv: Vec<String>,
+    pub changedir: Option<String>,
+    pub skip_install: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToxConfig {
+    pub envlist: Vec<String>,
+    pub envs: HashMap<String, TestEnvSpec>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RunOptions {
+    pub root_dir: PathBuf,
+    pub selected_envs: Option<Vec<String>>,
+    pub parallel: usize,
+    pub dry_run: bool,
+    pub no_venv: bool,
+    pub posargs: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct EnvResult {
+    pub env: String,
+    pub passed: bool,
+    pub exit_code: i32,
+    pub duration_ms: u128,
+    pub used_uv: bool,
+    pub commands_run: Vec<String>,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// Expand generative brace expressions like `py{311,312}-django{42,50}`.
+pub fn expand_factors(expr: &str) -> Vec<String> {
+    let mut results = vec![String::new()];
+    let chars: Vec<char> = expr.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '{' {
+            if let Some(close_rel) = chars[i + 1..].iter().position(|&c| c == '}') {
+                let inner: String = chars[i + 1..i + 1 + close_rel].iter().collect();
+                let alts: Vec<&str> = inner.split(',').map(|s| s.trim()).collect();
+                let mut next = Vec::with_capacity(results.len() * alts.len());
+                for prefix in &results {
+                    for alt in &alts {
+                        next.push(format!("{}{}", prefix, alt));
+                    }
+                }
+                results = next;
+                i += close_rel + 2;
+                continue;
+            }
+        }
+        for r in &mut results {
+            r.push(chars[i]);
+        }
+        i += 1;
+    }
+    results
+}
+
+fn split_envlist(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut buf = String::new();
+    let mut depth = 0usize;
+    for ch in raw.chars() {
+        match ch {
+            '{' => {
+                depth += 1;
+                buf.push(ch);
+            }
+            '}' => {
+                depth = depth.saturating_sub(1);
+                buf.push(ch);
+            }
+            ',' | '\n' if depth == 0 => {
+                let trimmed = buf.trim();
+                if !trimmed.is_empty() {
+                    out.extend(expand_factors(trimmed));
+                }
+                buf.clear();
+            }
+            _ => buf.push(ch),
+        }
+    }
+    let trimmed = buf.trim();
+    if !trimmed.is_empty() {
+        out.extend(expand_factors(trimmed));
+    }
+    out
+}
+
+fn parse_ini_sections(raw: &str) -> HashMap<String, HashMap<String, String>> {
+    let mut sections: HashMap<String, HashMap<String, String>> = HashMap::new();
+    let mut current_sec = String::new();
+    let mut current_key: Option<String> = None;
+
+    for raw_line in raw.lines() {
+        let line_no_cr = raw_line.trim_end_matches('\r');
+        let trimmed = line_no_cr.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            current_sec = trimmed[1..trimmed.len() - 1].trim().to_string();
+            sections.entry(current_sec.clone()).or_default();
+            current_key = None;
+            continue;
+        }
+        let is_indented = line_no_cr.starts_with(' ') || line_no_cr.starts_with('\t');
+        if is_indented {
+            if let Some(k) = &current_key {
+                if let Some(sec_map) = sections.get_mut(&current_sec) {
+                    let entry = sec_map.entry(k.clone()).or_default();
+                    if !entry.is_empty() {
+                        entry.push('\n');
+                    }
+                    entry.push_str(trimmed);
+                }
+                continue;
+            }
+        }
+        if let Some(eq_idx) = trimmed.find('=') {
+            let k = trimmed[..eq_idx].trim().to_string();
+            let v = trimmed[eq_idx + 1..].trim().to_string();
+            sections.entry(current_sec.clone()).or_default().insert(k.clone(), v);
+            current_key = Some(k);
+        }
+    }
+    sections
+}
+
+fn parse_lines_list(raw: &str) -> Vec<String> {
+    raw.lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(|l| l.to_string())
+        .collect()
+}
+
+fn parse_setenv(raw: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for line in parse_lines_list(raw) {
+        if let Some(idx) = line.find('=') {
+            map.insert(line[..idx].trim().to_string(), line[idx + 1..].trim().to_string());
+        }
+    }
+    map
+}
+
+fn parse_passenv(raw: &str) -> Vec<String> {
+    raw.split(|c: char| c == ',' || c.is_whitespace())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .collect()
+}
+
+fn apply_env_section(spec: &mut TestEnvSpec, kv: &HashMap<String, String>) {
+    if let Some(bp) = kv.get("basepython") {
+        spec.basepython = Some(bp.clone());
+    }
+    if let Some(deps) = kv.get("deps") {
+        spec.deps = parse_lines_list(deps);
+    }
+    if let Some(cmds) = kv.get("commands") {
+        spec.commands = parse_lines_list(cmds);
+    }
+    if let Some(se) = kv.get("setenv") {
+        spec.setenv.extend(parse_setenv(se));
+    }
+    if let Some(pe) = kv.get("passenv") {
+        spec.passenv.extend(parse_passenv(pe));
+    }
+    if let Some(cd) = kv.get("changedir") {
+        spec.changedir = Some(cd.clone());
+    }
+    if let Some(si) = kv.get("skip_install") {
+        spec.skip_install = si.eq_ignore_ascii_case("true");
+    }
+}
+
+/// Parse a `tox.ini` string into a `ToxConfig`.
+pub fn parse_tox_ini(raw: &str) -> Result<ToxConfig, String> {
+    let sections = parse_ini_sections(raw);
+    let tox_sec = sections
+        .get("tox")
+        .ok_or_else(|| "Missing [tox] section in tox.ini".to_string())?;
+    let raw_envlist = tox_sec
+        .get("envlist")
+        .ok_or_else(|| "Missing 'envlist' in [tox] section".to_string())?;
+    let envlist = split_envlist(raw_envlist);
+    if envlist.is_empty() {
+        return Err("Expanded envlist is empty".to_string());
+    }
+
+    let defaults = sections.get("testenv").cloned().unwrap_or_default();
+    let mut envs = HashMap::new();
+
+    for env_name in &envlist {
+        let mut spec = TestEnvSpec {
+            name: env_name.clone(),
+            basepython: None,
+            deps: Vec::new(),
+            commands: Vec::new(),
+            setenv: HashMap::new(),
+            passenv: Vec::new(),
+            changedir: None,
+            skip_install: false,
+        };
+        apply_env_section(&mut spec, &defaults);
+
+        let specific_key = format!("testenv:{}", env_name);
+        if let Some(specific) = sections.get(&specific_key) {
+            apply_env_section(&mut spec, specific);
+        }
+        envs.insert(env_name.clone(), spec);
+    }
+
+    Ok(ToxConfig { envlist, envs })
+}
+
+/// Load `tox.ini` or `[tool.tox]` `legacy_tox_ini` from `pyproject.toml`.
+pub fn load_config(root: &Path) -> Result<ToxConfig, String> {
+    let ini_path = root.join("tox.ini");
+    if ini_path.exists() {
+        let raw = fs::read_to_string(&ini_path).map_err(|e| format!("Failed to read tox.ini: {}", e))?;
+        return parse_tox_ini(&raw);
+    }
+    let pyproject = root.join("pyproject.toml");
+    if pyproject.exists() {
+        let raw = fs::read_to_string(&pyproject).map_err(|e| format!("Failed to read pyproject.toml: {}", e))?;
+        if let Some(extracted) = extract_legacy_tox_ini(&raw) {
+            return parse_tox_ini(&extracted);
+        }
+    }
+    Err(format!("No tox.ini or [tool.tox] legacy_tox_ini found in {}", root.display()))
+}
+
+fn extract_legacy_tox_ini(toml_raw: &str) -> Option<String> {
+    let marker = "legacy_tox_ini";
+    let idx = toml_raw.find(marker)?;
+    let after = &toml_raw[idx + marker.len()..];
+    for delim in ["\"\"\"", "'''"] {
+        if let Some(start) = after.find(delim) {
+            let rest = &after[start + delim.len()..];
+            if let Some(end) = rest.find(delim) {
+                return Some(rest[..end].to_string());
+            }
+        }
+    }
+    None
+}
+
+pub fn substitute_vars(
+    cmd: &str,
+    toxinidir: &Path,
+    envname: &str,
+    envdir: &Path,
+    envpython: &str,
+    posargs: &[String],
+) -> String {
+    let pos_joined = posargs.join(" ");
+    let mut out = cmd
+        .replace("{toxinidir}", &toxinidir.to_string_lossy())
+        .replace("{envname}", envname)
+        .replace("{envdir}", &envdir.to_string_lossy())
+        .replace("{envpython}", envpython)
+        .replace("{posargs}", &pos_joined);
+
+    // Support `{posargs:default}`
+    while let Some(start) = out.find("{posargs:") {
+        if let Some(end_rel) = out[start..].find('}') {
+            let default_val = &out[start + "{posargs:".len()..start + end_rel];
+            let repl = if posargs.is_empty() { default_val.to_string() } else { pos_joined.clone() };
+            out.replace_range(start..start + end_rel + 1, &repl);
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn split_shell_words(cmd: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    for ch in cmd.chars() {
+        match (quote, ch) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), c) => cur.push(c),
+            (None, '"') | (None, '\'') => quote = Some(ch),
+            (None, c) if c.is_whitespace() => {
+                if !cur.is_empty() {
+                    words.push(cur.clone());
+                    cur.clear();
+                }
+            }
+            (None, c) => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+    words
+}
+
+fn has_command(bin: &str) -> bool {
+    Command::new(bin)
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+fn resolve_base_python(spec: &TestEnvSpec) -> String {
+    if let Some(bp) = &spec.basepython {
+        return bp.clone();
+    }
+    if has_command("python") {
+        return "python".to_string();
+    }
+    if has_command("python3") {
+        return "python3".to_string();
+    }
+    "python".to_string()
+}
+
+fn venv_python_path(envdir: &Path) -> PathBuf {
+    if cfg!(windows) {
+        envdir.join("Scripts").join("python.exe")
+    } else {
+        envdir.join("bin").join("python")
+    }
+}
+
+fn run_single_env(spec: &TestEnvSpec, opts: &RunOptions, use_uv: bool) -> EnvResult {
+    let t0 = Instant::now();
+    let envdir = opts.root_dir.join(".tox-rs").join(&spec.name);
+    let base_py = resolve_base_python(spec);
+    let py_in_env = if opts.no_venv {
+        base_py.clone()
+    } else {
+        venv_python_path(&envdir).to_string_lossy().to_string()
+    };
+
+    let resolved_cmds: Vec<String> = spec
+        .commands
+        .iter()
+        .map(|c| substitute_vars(c, &opts.root_dir, &spec.name, &envdir, &py_in_env, &opts.posargs))
+        .collect();
+
+    if opts.dry_run {
+        return EnvResult {
+            env: spec.name.clone(),
+            passed: true,
+            exit_code: 0,
+            duration_ms: t0.elapsed().as_millis(),
+            used_uv: false,
+            commands_run: resolved_cmds,
+            stdout: String::new(),
+            stderr: String::new(),
+        };
+    }
+
+    let mut out_log = String::new();
+    let mut err_log = String::new();
+    let mut used_uv_flag = false;
+
+    if !opts.no_venv {
+        if !venv_python_path(&envdir).exists() {
+            fs::create_dir_all(opts.root_dir.join(".tox-rs")).ok();
+            let venv_out = if use_uv {
+                used_uv_flag = true;
+                Command::new("uv")
+                    .arg("venv")
+                    .arg(&envdir)
+                    .current_dir(&opts.root_dir)
+                    .output()
+            } else {
+                Command::new(&base_py)
+                    .arg("-m")
+                    .arg("venv")
+                    .arg(&envdir)
+                    .current_dir(&opts.root_dir)
+                    .output()
+            };
+            match venv_out {
+                Ok(o) if o.status.success() => {}
+                Ok(o) => {
+                    return EnvResult {
+                        env: spec.name.clone(),
+                        passed: false,
+                        exit_code: o.status.code().unwrap_or(1),
+                        duration_ms: t0.elapsed().as_millis(),
+                        used_uv: used_uv_flag,
+                        commands_run: resolved_cmds,
+                        stdout: String::from_utf8_lossy(&o.stdout).to_string(),
+                        stderr: String::from_utf8_lossy(&o.stderr).to_string(),
+                    };
+                }
+                Err(e) => {
+                    return EnvResult {
+                        env: spec.name.clone(),
+                        passed: false,
+                        exit_code: 1,
+                        duration_ms: t0.elapsed().as_millis(),
+                        used_uv: used_uv_flag,
+                        commands_run: resolved_cmds,
+                        stdout: String::new(),
+                        stderr: format!("Failed to create venv: {}", e),
+                    };
+                }
+            }
+        }
+
+        if !spec.deps.is_empty() {
+            let dep_out = if use_uv {
+                used_uv_flag = true;
+                Command::new("uv")
+                    .arg("pip")
+                    .arg("install")
+                    .arg("--python")
+                    .arg(&py_in_env)
+                    .args(&spec.deps)
+                    .current_dir(&opts.root_dir)
+                    .output()
+            } else {
+                Command::new(&py_in_env)
+                    .arg("-m")
+                    .arg("pip")
+                    .arg("install")
+                    .args(&spec.deps)
+                    .current_dir(&opts.root_dir)
+                    .output()
+            };
+            if let Ok(o) = dep_out {
+                if !o.status.success() {
+                    return EnvResult {
+                        env: spec.name.clone(),
+                        passed: false,
+                        exit_code: o.status.code().unwrap_or(1),
+                        duration_ms: t0.elapsed().as_millis(),
+                        used_uv: used_uv_flag,
+                        commands_run: resolved_cmds,
+                        stdout: String::from_utf8_lossy(&o.stdout).to_string(),
+                        stderr: String::from_utf8_lossy(&o.stderr).to_string(),
+                    };
+                }
+            }
+        }
+    }
+
+    let workdir = match &spec.changedir {
+        Some(cd) => opts.root_dir.join(cd),
+        None => opts.root_dir.clone(),
+    };
+
+    for cmd_str in &resolved_cmds {
+        let parts = split_shell_words(cmd_str);
+        if parts.is_empty() {
+            continue;
+        }
+        let mut prog = parts[0].clone();
+        if !opts.no_venv && (prog == "python" || prog == "python3") {
+            prog = py_in_env.clone();
+        } else if !opts.no_venv {
+            let bin_candidate = if cfg!(windows) {
+                envdir.join("Scripts").join(format!("{}.exe", prog))
+            } else {
+                envdir.join("bin").join(&prog)
+            };
+            if bin_candidate.exists() {
+                prog = bin_candidate.to_string_lossy().to_string();
+            }
+        }
+
+        let mut command = Command::new(&prog);
+        command.args(&parts[1..]).current_dir(&workdir);
+        for (k, v) in &spec.setenv {
+            command.env(k, v);
+        }
+        if !opts.no_venv {
+            command.env("VIRTUAL_ENV", &envdir);
+        }
+        for pk in &spec.passenv {
+            if let Ok(val) = env::var(pk) {
+                command.env(pk, val);
+            }
+        }
+
+        match command.output() {
+            Ok(o) => {
+                out_log.push_str(&String::from_utf8_lossy(&o.stdout));
+                err_log.push_str(&String::from_utf8_lossy(&o.stderr));
+                if !o.status.success() {
+                    return EnvResult {
+                        env: spec.name.clone(),
+                        passed: false,
+                        exit_code: o.status.code().unwrap_or(1),
+                        duration_ms: t0.elapsed().as_millis(),
+                        used_uv: used_uv_flag,
+                        commands_run: resolved_cmds,
+                        stdout: out_log,
+                        stderr: err_log,
+                    };
+                }
+            }
+            Err(e) => {
+                err_log.push_str(&format!("Failed to execute '{}': {}", prog, e));
+                return EnvResult {
+                    env: spec.name.clone(),
+                    passed: false,
+                    exit_code: 1,
+                    duration_ms: t0.elapsed().as_millis(),
+                    used_uv: used_uv_flag,
+                    commands_run: resolved_cmds,
+                    stdout: out_log,
+                    stderr: err_log,
+                };
+            }
+        }
+    }
+
+    EnvResult {
+        env: spec.name.clone(),
+        passed: true,
+        exit_code: 0,
+        duration_ms: t0.elapsed().as_millis(),
+        used_uv: used_uv_flag,
+        commands_run: resolved_cmds,
+        stdout: out_log,
+        stderr: err_log,
+    }
+}
+
+/// Run all selected environments in parallel (bounded by `opts.parallel`).
+pub fn run_matrix(cfg: &ToxConfig, opts: &RunOptions) -> Vec<EnvResult> {
+    let target_names: Vec<String> = match &opts.selected_envs {
+        Some(sel) => sel.clone(),
+        None => cfg.envlist.clone(),
+    };
+    let specs: Vec<TestEnvSpec> = target_names
+        .iter()
+        .filter_map(|name| cfg.envs.get(name).cloned())
+        .collect();
+
+    let use_uv = !opts.dry_run && !opts.no_venv && has_command("uv");
+    let workers = opts.parallel.max(1).min(specs.len().max(1));
+    let next_idx = Mutex::new(0usize);
+    let results: Mutex<Vec<(usize, EnvResult)>> = Mutex::new(Vec::with_capacity(specs.len()));
+
+    thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| loop {
+                let idx = {
+                    let mut guard = next_idx.lock().unwrap();
+                    let cur = *guard;
+                    if cur >= specs.len() {
+                        return;
+                    }
+                    *guard += 1;
+                    cur
+                };
+                let res = run_single_env(&specs[idx], opts, use_uv);
+                results.lock().unwrap().push((idx, res));
+            });
+        }
+    });
+
+    let mut ordered = results.into_inner().unwrap();
+    ordered.sort_by_key(|(i, _)| *i);
+    ordered.into_iter().map(|(_, r)| r).collect()
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+pub fn results_to_json(results: &[EnvResult], total_ms: u128) -> String {
+    let all_passed = results.iter().all(|r| r.passed);
+    let mut items = Vec::with_capacity(results.len());
+    for r in results {
+        let cmds: Vec<String> = r.commands_run.iter().map(|c| json_escape(c)).collect();
+        items.push(format!(
+            "    {{\"env\":{},\"passed\":{},\"exit_code\":{},\"duration_ms\":{},\"used_uv\":{},\"commands\":[{}]}}",
+            json_escape(&r.env),
+            r.passed,
+            r.exit_code,
+            r.duration_ms,
+            r.used_uv,
+            cmds.join(",")
+        ));
+    }
+    format!(
+        "{{\n  \"all_passed\": {},\n  \"total_ms\": {},\n  \"results\": [\n{}\n  ]\n}}",
+        all_passed,
+        total_ms,
+        items.join(",\n")
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expands_generative_factors() {
+        let got = expand_factors("py{311,312}-django{42,50}");
+        assert_eq!(got, vec!["py311-django42", "py311-django50", "py312-django42", "py312-django50"]);
+    }
+
+    #[test]
+    fn parses_tox_ini_and_overrides() {
+        let ini = r#"
+[tox]
+envlist = py{311,312}, lint
+
+[testenv]
+deps = pytest
+commands = pytest -q
+
+[testenv:lint]
+deps = ruff
+commands = ruff check .
+"#;
+        let cfg = parse_tox_ini(ini).unwrap();
+        assert_eq!(cfg.envlist, vec!["py311", "py312", "lint"]);
+        assert_eq!(cfg.envs["py311"].commands, vec!["pytest -q"]);
+        assert_eq!(cfg.envs["lint"].deps, vec!["ruff"]);
+        assert_eq!(cfg.envs["lint"].commands, vec!["ruff check ."]);
+    }
+
+    #[test]
+    fn substitutes_posargs_and_paths() {
+        let root = PathBuf::from("/repo");
+        let envdir = PathBuf::from("/repo/.tox-rs/py312");
+        let s = substitute_vars("pytest {posargs:tests} --root {toxinidir} --env {envname}", &root, "py312", &envdir, "python", &[]);
+        assert_eq!(s, "pytest tests --root /repo --env py312");
+        let s2 = substitute_vars("pytest {posargs:tests}", &root, "py312", &envdir, "python", &["tests/unit".into()]);
+        assert_eq!(s2, "pytest tests/unit");
+    }
+}
