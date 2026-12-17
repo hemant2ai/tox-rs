@@ -40,6 +40,7 @@ commands =
             parallel: 3,
             dry_run: false,
             no_venv: true,
+            recreate: false,
             posargs: vec![],
         },
     );
@@ -110,6 +111,7 @@ skip_install = true
             parallel: 3,
             dry_run: false,
             no_venv: true,
+            recreate: false,
             posargs: vec![],
         },
     );
@@ -152,6 +154,7 @@ commands =
             parallel: 2,
             dry_run: false,
             no_venv: true,
+            recreate: false,
             posargs: vec![],
         },
     );

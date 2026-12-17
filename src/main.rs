@@ -17,6 +17,7 @@ fn print_help() {
          -r, --root <DIR>       Project root containing tox.ini or pyproject.toml\n  \
          --dry-run              Print resolved commands without executing\n  \
          --no-venv              Skip virtualenv creation; run commands directly\n  \
+         --recreate             Recreate virtualenvs from scratch\n  \
          --json                 Emit machine-readable JSON matrix report\n  \
          -h, --help             Show this help message"
     );
@@ -28,6 +29,7 @@ fn main() {
     let mut list_only = false;
     let mut dry_run = false;
     let mut no_venv = false;
+    let mut recreate = false;
     let mut json_out = false;
     let mut root_dir = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let mut parallel = thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
@@ -47,6 +49,7 @@ fn main() {
             "-l" | "--list" => list_only = true,
             "--dry-run" => dry_run = true,
             "--no-venv" => no_venv = true,
+            "--recreate" => recreate = true,
             "--json" => json_out = true,
             "-e" | "--env" => {
                 i += 1;
@@ -122,6 +125,7 @@ fn main() {
             parallel,
             dry_run,
             no_venv,
+            recreate,
             posargs,
         },
     );

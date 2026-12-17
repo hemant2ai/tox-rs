@@ -37,6 +37,7 @@ pub struct RunOptions {
     pub parallel: usize,
     pub dry_run: bool,
     pub no_venv: bool,
+    pub recreate: bool,
     pub posargs: Vec<String>,
 }
 
@@ -217,13 +218,14 @@ fn filter_factor_lines(lines: Vec<String>, env_name: &str) -> Vec<String> {
     for line in lines {
         if let Some(colon_idx) = line.find(':') {
             let prefix = line[..colon_idx].trim();
-            // Treat as factor condition only if prefix has no spaces and looks like factor tags (not URLs/Windows drives)
+            let rest = &line[colon_idx + 1..];
             let looks_like_factor = !prefix.is_empty()
-                && !prefix.contains(' ')
-                && !prefix.contains('/')
-                && !prefix.contains('\\')
+                && !rest.starts_with("//")
                 && prefix.len() <= 40
-                && !matches!(prefix, "http" | "https" | "C" | "D");
+                && !matches!(prefix, "http" | "https" | "C" | "D")
+                && prefix
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ',' | '!' | '.'));
             if looks_like_factor {
                 if matches_factor_condition(prefix, &env_factors) {
                     let val = line[colon_idx + 1..].trim();
@@ -619,6 +621,9 @@ fn run_single_env(spec: &TestEnvSpec, opts: &RunOptions, use_uv: bool) -> EnvRes
     let mut used_uv_flag = false;
 
     if !opts.no_venv {
+        if opts.recreate && envdir.exists() {
+            fs::remove_dir_all(&envdir).ok();
+        }
         if !venv_python_path(&envdir).exists() {
             fs::create_dir_all(opts.root_dir.join(".tox-rs")).ok();
             let venv_out = if use_uv {
@@ -1095,5 +1100,22 @@ commands = ["ruff", "check", "."]
         assert_eq!(cfg.envlist, vec!["py311", "py312", "lint"]);
         assert_eq!(cfg.envs["py311"].commands, vec!["pytest -q"]);
         assert_eq!(cfg.envs["lint"].commands, vec!["ruff check ."]);
+    }
+
+    #[test]
+    fn preserves_git_urls_and_scheme_urls_in_deps() {
+        let ini = r#"
+[tox]
+envlist = py312
+
+[testenv]
+deps =
+    git+https://github.com/org/repo.git
+    py312: pytest>=8.0
+commands =
+    pytest
+"#;
+        let cfg = parse_tox_ini(ini).unwrap();
+        assert_eq!(cfg.envs["py312"].deps, vec!["git+https://github.com/org/repo.git", "pytest>=8.0"]);
     }
 }
